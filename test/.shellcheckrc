@@ -1,0 +1,12 @@
+# Test case files and helpers are sourced by test/cli_tests and have no
+# shebang; lint them as POSIX sh.
+shell=sh
+
+# The scenario DSL defines a `Then` step keyword. Shell keywords are
+# lowercase, so `Then` is an ordinary command name, but shellcheck flags it
+# as a likely typo of `then`.
+disable=SC1081
+
+# Steps share scenario state (slip_id, slip_contents, actual_exit_status,
+# ...) through variables assigned in other sourced files.
+disable=SC2154

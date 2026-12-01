@@ -1,0 +1,51 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Ubuntu's /bin/sh is dash and its tools are GNU; macOS's /bin/sh is bash
+    # and its tools are BSD. Together they catch non-POSIX shell and utility
+    # usage in snote and the test suite.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bmake mandoc
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install yq shellcheck
+
+      - name: Show tool versions
+        run: |
+          ls -l /bin/sh
+          yq --version
+          shellcheck --version
+
+      - name: Check dependencies
+        run: make check-deps
+
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: make lint
+
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: make test
+
+      - name: Test with BSD make
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bmake test

@@ -1,0 +1,42 @@
+#!/usr/bin/env sh
+
+################################################################################
+# Re-run the test suite (spec output) whenever a tracked file changes.
+# Works from any directory. Requires git and entr.
+################################################################################
+
+set -eu
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
+PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/.." && pwd -P)
+
+ensure_command_exists() {
+    cmd="$1"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        printf "Error: required command '%s' not found in PATH.\n" "$cmd" >&2
+        exit 1
+    fi
+}
+
+cleanup() {
+    printf '\033[?12h' # Enable cursor blink
+    printf '\033[?25h' # Show cursor
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+ensure_command_exists git
+ensure_command_exists entr
+
+printf '\033[?25l' # Hide cursor
+printf '\033[?12l' # Disable cursor blink
+
+# List files relative to the project root and run entr from there, so the
+# paths it watches are valid wherever this script was started. The project
+# directory reaches the command through the environment rather than being
+# spliced into its text, so unusual characters in the path are harmless.
+cd "${PROJECT_DIR}"
+export PROJECT_DIR
+# shellcheck disable=SC2016 # expanded by the inner shell, on purpose
+git ls-files | entr -r sh -c 'cd "${PROJECT_DIR}" && clear && ./test/cli_tests -o spec'

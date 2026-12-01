@@ -1,0 +1,1322 @@
+#!/usr/bin/env sh
+#
+# snote: keep a slipbox of Markdown notes named by UUID.
+#
+# See snote(1) or the README for usage and the command-line contract, and
+# CONTRIBUTING.md for how this script is organized. MIT License.
+
+set -eu
+
+SLIPBOX_VERSION="1.0.0"
+SLIPBOX_NOT_SET="Error: the SLIPBOX environment variable is not set."
+SLIPBOX_PATH_NOT_FOUND="Error: slipbox path does not exist."
+SLIPBOX_NOT_READABLE="Error: slipbox is not readable. Check permissions."
+SLIPBOX_NOT_TRAVERSABLE="Error: slipbox is not traversable. Check permissions."
+SLIPBOX_NOT_WRITABLE="Error: slipbox is not writable. Check permissions."
+SLIPBOX_NOT_A_DIRECTORY="Error: slipbox exists but is not a directory."
+SLIPBOX_MISSING_SLIP_ID="Error: missing slip id."
+SLIPBOX_INVALID_SLIP_ID="Error: invalid slip id."
+SLIPBOX_SLIP_ID_PATH_TRAVERSAL="Error: slip id contains path traversal sequences."
+SLIPBOX_SLIP_DIR_NOT_A_DIRECTORY="Error: slip path exists but is not a directory."
+SLIPBOX_SLIP_FILE_NOT_A_FILE="Error: slip file path exists but is not a file."
+SLIPBOX_SLIP_FILE_IS_A_LINK="Error: slip file is a symbolic or hard link; snote only replaces plain files."
+SLIPBOX_SLIP_NOT_FOUND="Error: no such slip."
+SLIPBOX_SLIP_NOT_READABLE="Error: slip is not readable. Check permissions."
+SLIPBOX_SLIP_NOT_WRITABLE="Error: slip is not writable. Check permissions."
+SLIPBOX_SLIP_NOT_TRAVERSABLE="Error: slip is not traversable. Check permissions."
+SLIPBOX_CONTENT_NOT_FOUND="Error: slip exists but has no contents."
+SLIPBOX_CONTENT_NOT_READABLE="Error: slip contents are not readable."
+SLIPBOX_CONTENT_NOT_WRITABLE="Error: slip contents are not writable."
+SLIPBOX_CONTENT_MISSING_TITLE="Error: missing title (the first \"# \" heading)."
+SLIPBOX_CONTENT_BAD_FRONT_MATTER="Error: front matter can't be parsed."
+SLIPBOX_CONTENT_FRONT_MATTER_NOT_A_MAPPING="Error: front matter must be a mapping (\"key: value\" lines)."
+SLIPBOX_CONTENT_TAGS_NOT_A_SEQUENCE="Error: front matter tags must be a sequence."
+SLIPBOX_CONTENT_TAGS_MUST_BE_STRINGS="Error: front matter tags must be strings."
+SLIPBOX_CACHE_NOT_FOUND="Error: cache not found."
+SLIPBOX_CACHE_NOT_READABLE="Error: cache not readable."
+SLIPBOX_CACHE_DAMAGED="Error: the cache is damaged. Run \"snote -r\" to rebuild it."
+SLIPBOX_INVALID_PATH="Error: slipbox path contains invalid characters."
+SLIPBOX_YQ_UNSUPPORTED="Error: yq v4 (https://github.com/mikefarah/yq) is required."
+
+# Configuration Constants
+SLIPBOX_MAX_TAG_LENGTH=64
+SLIPBOX_MAX_GENERATOR_LENGTH=256
+SLIPBOX_DEFAULT_DIR_PERMS=700
+SLIPBOX_LOCK_ATTEMPTS=100 # tries, 0.1 seconds apart where `sleep` allows it
+
+# Exit statuses. These are part of the command-line contract (see README).
+SLIPBOX_EXIT_ERROR=1         # a problem with the environment or the system
+SLIPBOX_EXIT_USAGE=2         # an invalid invocation
+SLIPBOX_EXIT_NOT_FOUND=3     # no such slip
+SLIPBOX_EXIT_INVALID_INPUT=4 # the slip ID or the slip contents were rejected
+SLIPBOX_EXIT_LOCKED=5        # the cache lock was not acquired; try again
+
+SLIPBOX_CACHE_RECORD_SEPARATOR="$(printf '\036')"
+SLIPBOX_USAGE_MESSAGE="\
+Usage: snote -h | -v | -n | -g <id> | -s <id> | -r | -l
+
+Options (exactly one):
+  -h        Show this help message
+  -v        Show version information
+  -n        Generate a new UUIDv4 slip ID
+  -g <id>   Print the slip with the given ID
+  -s <id>   Save a slip with the given ID from stdin
+  -r        Regenerate the slip cache
+  -l        List slips"
+
+################################################################################
+# Helpers
+################################################################################
+
+################################################################################
+# Print error message to stderr.
+# Arguments:
+#   $1: Error message to display
+# Outputs:
+#   Writes error message to stderr
+################################################################################
+print_error() {
+    printf '%s\n' "${1}" >&2
+}
+
+################################################################################
+# Print usage message to stdout.
+# Globals:
+#   SLIPBOX_USAGE_MESSAGE
+# Outputs:
+#   Writes usage message to stdout
+################################################################################
+print_usage() {
+    printf '%s\n' "${SLIPBOX_USAGE_MESSAGE}"
+}
+
+################################################################################
+# Print error message and exit with specified code.
+# Arguments:
+#   $1: Error message to display
+#   $2: Exit status (optional, defaults to SLIPBOX_EXIT_ERROR)
+# Returns:
+#   Does not return (exits)
+################################################################################
+fail_with() {
+    print_error "${1}"
+    exit "${2:-${SLIPBOX_EXIT_ERROR}}"
+}
+
+################################################################################
+# Print usage message to stderr and exit with the usage error status.
+# Outputs:
+#   Writes usage message to stderr
+# Returns:
+#   Does not return (exits with SLIPBOX_EXIT_USAGE)
+################################################################################
+fail_with_usage_error() {
+    print_usage >&2
+    exit "${SLIPBOX_EXIT_USAGE}"
+}
+
+################################################################################
+# Undo what an unfinished run leaves behind, when snote exits, however it
+# exits: remove registered temporary files, release the cache lock, and
+# remove the slipbox directories a rejected save created. Directories are
+# removed with `rmdir`, which only removes empty ones.
+# Paths come from mktemp inside a validated slipbox, so they contain no
+# whitespace or glob characters and can be kept in a space-separated list.
+# Globals:
+#   temp_files, cache_lock, SLIPBOX, created_slipbox_top
+################################################################################
+cleanup() {
+    # shellcheck disable=SC2086 # deliberate splitting; see above
+    [ -z "${temp_files}" ] || rm -f ${temp_files}
+    [ -z "${cache_lock}" ] || rm -f "${cache_lock}"
+    if [ -n "${created_slipbox_top}" ]; then
+        dir="${SLIPBOX}"
+        while rmdir "${dir}" 2>/dev/null &&
+            [ "${dir}" != "${created_slipbox_top}" ]; do
+            dir=$(dirname "${dir}")
+        done
+    fi
+}
+
+################################################################################
+# Register a temporary file for removal on exit.
+# Arguments:
+#   $1: Temporary file path
+# Globals:
+#   temp_files
+################################################################################
+register_temp_file() {
+    temp_files="${temp_files} ${1}"
+}
+
+################################################################################
+# Take the cache lock, waiting for another snote process to release it.
+# The lock is a file next to the cache, created by the shell itself with
+# noclobber set, which fails if the file already exists: only one process
+# can create it. (`mkdir` is not a safe alternative: some implementations,
+# such as uutils, let two concurrent calls both succeed.) The lock is
+# released by `cleanup` when snote exits.
+# Globals:
+#   SLIPBOX, SLIPBOX_LOCK_ATTEMPTS, cache_lock
+# Returns:
+#   Exits if the lock cannot be taken
+################################################################################
+acquire_cache_lock() {
+    lock_file="${SLIPBOX}/.cache.lock"
+    attempts=1
+    # noclobber is set in a subshell, so other redirections are unaffected.
+    until (set -C && : >"${lock_file}") 2>/dev/null; do
+        # The holder may release the lock between the attempt and any check,
+        # so keep retrying and only diagnose once the attempts run out.
+        if [ "${attempts}" -ge "${SLIPBOX_LOCK_ATTEMPTS}" ]; then
+            [ -e "${lock_file}" ] ||
+                fail_with "Error: failed to create the cache lock: ${lock_file}"
+            fail_with "Error: the cache is locked by another snote process. \
+If none is running, remove ${lock_file}" "${SLIPBOX_EXIT_LOCKED}"
+        fi
+        attempts=$((attempts + 1))
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    cache_lock="${lock_file}"
+}
+
+################################################################################
+# Check if path contains valid characters for slipbox directory.
+# Arguments:
+#   $1: Path to validate
+# Returns:
+#   0 if valid, 1 if invalid (empty path or shell metacharacters)
+################################################################################
+is_slipbox_path_valid() {
+    [ -n "${1:-}" ] || return 1
+    ! contains_shell_metacharacters "$1"
+}
+
+################################################################################
+# Normalize the slipbox path without modifying global state.
+# Globals:
+#   SLIPBOX (read)
+# Outputs:
+#   Writes normalized path to stdout
+# Returns:
+#   Exits if path is invalid or contains metacharacters
+################################################################################
+normalize_slipbox() {
+    path="${SLIPBOX:-}"
+
+    [ -n "$path" ] || fail_with "${SLIPBOX_NOT_SET}"
+    is_slipbox_path_valid "$path" || fail_with "${SLIPBOX_INVALID_PATH}"
+
+    if command -v realpath >/dev/null 2>&1; then
+        if normalized_path="$(realpath "$path" 2>/dev/null)"; then
+            is_slipbox_path_valid "$normalized_path" || fail_with "${SLIPBOX_INVALID_PATH}"
+            printf '%s' "$normalized_path"
+        else
+            contains_path_traversal "$path" && fail_with "${SLIPBOX_INVALID_PATH}"
+            printf '%s' "$path"
+        fi
+    else
+        contains_path_traversal "$path" && fail_with "${SLIPBOX_INVALID_PATH}"
+        printf '%s' "$path"
+    fi
+}
+
+################################################################################
+# Usage and Argument Parsing
+################################################################################
+
+################################################################################
+# Parse the command line into the action to run and its slip ID.
+# Arguments:
+#   The command-line arguments
+# Globals:
+#   action, slip_id (set)
+# Returns:
+#   Exits with a usage error unless exactly one action is given
+################################################################################
+parse_options() {
+    [ $# -eq 0 ] && fail_with_usage_error
+    action=""
+    while getopts ":hvng:s:rl" opt; do
+        [ -n "${action}" ] && fail_with_usage_error
+
+        case "${opt}" in
+        h)
+            action="help"
+            ;;
+        v)
+            action="version"
+            ;;
+        n)
+            action="next"
+            ;;
+        g)
+            action="get"
+            slip_id="${OPTARG}"
+            ;;
+        s)
+            action="save"
+            slip_id="${OPTARG}"
+            ;;
+        r)
+            action="regenerate"
+            ;;
+        l)
+            action="list"
+            ;;
+        :)
+            fail_with "Error: option -${OPTARG} requires an argument." \
+                "${SLIPBOX_EXIT_USAGE}"
+            ;;
+        \?)
+            fail_with "Error: invalid option: -${OPTARG}" "${SLIPBOX_EXIT_USAGE}"
+            ;;
+        esac
+    done
+    shift "$((OPTIND - 1))"
+    [ $# -eq 0 ] || fail_with_usage_error
+}
+
+################################################################################
+# Generate a UUIDv4 using entropy from /dev/urandom.
+# RFC 4122-compliant fallback for environments without uuidgen.
+# Outputs:
+#   Writes UUIDv4 to stdout
+# Returns:
+#   0 (relies on /dev/urandom availability)
+################################################################################
+generate_uuid_fallback() {
+    hex=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+
+    b1=$(printf "%s" "$hex" | cut -c1-8)
+    b2=$(printf "%s" "$hex" | cut -c9-12)
+    b3_raw=$(printf "%s" "$hex" | cut -c13-16)
+    b4_raw=$(printf "%s" "$hex" | cut -c17-20)
+    b5=$(printf "%s" "$hex" | cut -c21-32)
+
+    b3_num=$((0x$b3_raw))
+    b3=$(printf "%04x" $(((b3_num & 0x0fff) | 0x4000)))
+
+    b4_prefix=$(printf "%s" "$b4_raw" | cut -c1-2)
+    b4_suffix=$(printf "%s" "$b4_raw" | cut -c3-4)
+    b4_num=$((0x$b4_prefix))
+    b4=$(printf "%02x%s" $(((b4_num & 0x3f) | 0x80)) "$b4_suffix")
+
+    printf '%s-%s-%s-%s-%s\n' "$b1" "$b2" "$b3" "$b4" "$b5"
+}
+
+################################################################################
+# Markdown Helpers
+################################################################################
+
+################################################################################
+# Extract YAML front matter from markdown content.
+# Arguments:
+#   stdin: Markdown content
+# Outputs:
+#   Writes YAML front matter to stdout (empty if none)
+################################################################################
+extract_front_matter() {
+    awk '
+        state == 0 && $0 ~ /^[[:space:]]*$/ { next }
+        state == 0 && $0 == "---" { state = 1; next }
+        state == 1 && $0 == "---" { exit }
+        state == 1 { print }
+        state == 0 { exit }
+    '
+}
+
+################################################################################
+# Validate tag format and length constraints.
+# Arguments:
+#   $1: Tag string to validate
+# Globals:
+#   SLIPBOX_MAX_TAG_LENGTH
+# Returns:
+#   0 if valid, 1 if invalid (empty, whitespace, invalid chars, or too long)
+################################################################################
+is_tag_valid() {
+    [ -n "${1}" ] || return 1 # Empty
+
+    case "${1}" in
+    *[[:space:]]*) return 1 ;;    # Contains whitespace
+    *[!a-zA-Z0-9_-]*) return 1 ;; # Contains disallowed characters
+    esac
+
+    # Too long...
+    # (Only ASCII is left, so characters are bytes.)
+    [ "${#1}" -le "$SLIPBOX_MAX_TAG_LENGTH" ] || return 1
+
+    return 0
+}
+
+################################################################################
+# Check that `yq` is mikefarah's yq, version 4. Another program named `yq`
+# (such as the Python jq wrapper) rejects or misreads the front matter
+# expressions used here.
+# Returns:
+#   0 if supported, 1 if yq is missing or not mikefarah's yq v4
+################################################################################
+is_yq_supported() {
+    command -v yq >/dev/null 2>&1 || return 1
+    yq --version 2>/dev/null | grep -Eq 'mikefarah/yq.* version v?4\.'
+}
+
+################################################################################
+# Validate UUID generator command for shell injection safety.
+# Arguments:
+#   $1: UUID generator command/path to validate
+# Globals:
+#   SLIPBOX_MAX_GENERATOR_LENGTH
+# Returns:
+#   0 if safe, 1 if unsafe (empty, metacharacters, or length > 256)
+################################################################################
+is_uuid_generator_safe() {
+    # Reject empty string
+    [ -n "${1}" ] || return 1
+
+    # Check for dangerous shell metacharacters
+    case "${1}" in
+    *';'* | *'&'* | *'|'* | *'`'* | *'$'* | *'('* | *')'* | *'<'* | *'>'* | \
+        *'{'* | *'}'*)
+        return 1
+        ;;
+    *'['* | *']'* | *'"'* | *\'* | *'!'* | *'#'* | *'?'* | *'*'*)
+        return 1
+        ;;
+    esac
+
+    # Only allow safe characters: alphanumeric, underscore, hyphen, slash, dot
+    case "${1}" in
+    *[!a-zA-Z0-9_/.-]*) return 1 ;;
+    esac
+
+    # Prevent extremely long values
+    # (Only ASCII is left, so characters are bytes.)
+    [ "${#1}" -le "$SLIPBOX_MAX_GENERATOR_LENGTH" ] || return 1
+
+    return 0
+}
+
+################################################################################
+# Extract and validate title from markdown content.
+# The title is the text of the first level-one ATX heading (`# Title`) outside
+# fenced code blocks. An optional closing sequence (`# Title #`) is removed,
+# tabs become spaces, and other control characters are dropped so the title
+# is safe to store in the cache and print in tab-separated output. Front
+# matter (as found by `extract_front_matter`) is skipped first.
+# Arguments:
+#   stdin: Markdown content
+# Outputs:
+#   Writes title string to stdout
+# Returns:
+#   0 if successful, 1 if no title found
+################################################################################
+get_title_or_fail() {
+    title=$(awk '
+        # Skip leading blank lines and the front matter block after them.
+        state == 0 && /^[[:space:]]*$/ { next }
+        state == 0 && $0 == "---" { state = 1; next }
+        state == 1 { if ($0 == "---") state = 2; next }
+        state == 2 && /^[[:space:]]*$/ { next }
+        { state = 3 }
+
+        /^[ ]*(```|~~~)/ { in_fence = !in_fence; next }
+        !in_fence && /^#[ \t]/ {
+            sub(/^#[ \t]+/, "")
+            gsub(/\t/, " ")
+            gsub(/[\001-\037\177]/, "")
+            sub(/[[:space:]]#+[[:space:]]*$/, "")
+            sub(/[[:space:]]+$/, "")
+            print
+            exit
+        }
+    ')
+
+    if [ -z "$title" ]; then
+        print_error "$SLIPBOX_CONTENT_MISSING_TITLE"
+        return 1
+    fi
+
+    printf '%s\n' "$title"
+}
+
+################################################################################
+# Extract and validate tags from YAML front matter.
+# A single `yq` call reports what the front matter holds on its first line
+# (its type, whether it has a `tags` key, the type of that value, and how many
+# of its elements are not strings), followed by the tags one per line as JSON
+# strings. Front matter must be a mapping, or empty apart from comments.
+# Slips without front matter skip `yq` entirely.
+# Arguments:
+#   stdin: Markdown content with YAML front matter
+# Outputs:
+#   Writes comma-separated tags to stdout (empty if no tags)
+# Returns:
+#   0 if successful, 1 for bad YAML or invalid tag format
+################################################################################
+get_tags_or_fail() {
+    front_matter=$(extract_front_matter)
+
+    if [ -z "$front_matter" ]; then
+        printf '\n'
+        return 0
+    fi
+
+    # Tags are printed as JSON strings, so a tag containing a comma or newline
+    # stays a single (invalid) tag instead of being split. Valid tags contain
+    # no characters that JSON escapes, so stripping the quotes gives the tag.
+    # Anything but a mapping is replaced by an empty one before `has` and
+    # `.tags` are applied, because they fail on a sequence; the summary
+    # still reports the original type.
+    # shellcheck disable=SC2016 # $document is a yq variable, not a shell one
+    if ! yq_output=$(printf '%s\n' "$front_matter" | yq -o=json -I=0 '
+        type as $document |
+        ([.] | map(select(type == "!!map")) | .[0] // {}) |
+        (
+            [
+                $document,
+                has("tags"),
+                (.tags | type),
+                ([.tags | select(type == "!!seq") | .[] |
+                    select(type != "!!str")] | length)
+            ],
+            (.tags | select(type == "!!seq") | .[])
+        )' 2>/dev/null); then
+        print_error "${SLIPBOX_CONTENT_BAD_FRONT_MATTER}"
+        return 1
+    fi
+
+    summary=""
+    tags=""
+    while IFS= read -r line; do
+        if [ -z "$summary" ]; then
+            summary=$line
+            case "$summary" in
+            '["!!null",false,'* | '["!!map",false,'*) ;;
+            '["!!map",true,"!!seq",0]') ;;
+            '["!!map",true,"!!seq",'*)
+                print_error "$SLIPBOX_CONTENT_TAGS_MUST_BE_STRINGS"
+                return 1
+                ;;
+            '["!!map",true,'*)
+                print_error "$SLIPBOX_CONTENT_TAGS_NOT_A_SEQUENCE"
+                return 1
+                ;;
+            '["!!'*)
+                print_error "$SLIPBOX_CONTENT_FRONT_MATTER_NOT_A_MAPPING"
+                return 1
+                ;;
+            *)
+                print_error "${SLIPBOX_CONTENT_BAD_FRONT_MATTER}"
+                return 1
+                ;;
+            esac
+            continue
+        fi
+
+        tag=${line#\"}
+        tag=${tag%\"}
+        if ! is_tag_valid "$tag"; then
+            print_error "Error: invalid tag: ${tag}"
+            return 1
+        fi
+        tags="${tags:+${tags},}${tag}"
+    done <<EOF
+$yq_output
+EOF
+
+    printf '%s\n' "$tags"
+}
+
+################################################################################
+# Generate formatted cache entry for slip metadata.
+# Arguments:
+#   $1: Slip ID (UUID)
+#   $2: Slip title
+#   $3: Comma-separated tags
+# Globals:
+#   SLIPBOX_CACHE_RECORD_SEPARATOR
+# Outputs:
+#   Writes cache entry line to stdout
+################################################################################
+generate_cache_entry() {
+    id="$1"
+    title="${2}"
+    tags="${3}"
+    printf '%s%s%s%s%s\n' \
+        "$id" "${SLIPBOX_CACHE_RECORD_SEPARATOR}" \
+        "$title" "${SLIPBOX_CACHE_RECORD_SEPARATOR}" \
+        "$tags"
+}
+
+################################################################################
+# Create temporary file in specified directory with proper error handling.
+# Arguments:
+#   $1: Base directory for temporary file
+# Outputs:
+#   Writes temporary file path to stdout
+# Returns:
+#   0 if successful, 1 if mktemp fails
+################################################################################
+create_temp_file_in_dir() {
+    base_dir="$1"
+    # A hidden name keeps the file out of the slip directory scan.
+    temp_file=$(mktemp "${base_dir}/.snote.XXXXXX") || return 1
+    printf '%s' "$temp_file"
+}
+
+################################################################################
+# Check for shell metacharacters in path.
+# Arguments:
+#   $1: Path string to check
+# Returns:
+#   0 if metacharacters found, 1 if safe
+################################################################################
+contains_shell_metacharacters() {
+    case "$1" in
+    *'$'* | *'`'* | *'*'* | *'?'* | *'['* | *']'* | *'{'* | *'}'* | *'|'* | \
+        *'&'* | *';'* | *'<'* | *'>'* | *'('* | *')'* | *"'"* | *'"'* | *' '* | \
+        *'	'* | *'
+'*)
+        return 0
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+}
+
+################################################################################
+# Check for path traversal patterns.
+# Arguments:
+#   $1: Path string to check
+# Returns:
+#   0 if traversal patterns found, 1 if safe
+################################################################################
+contains_path_traversal() {
+    case "$1" in
+    ../* | */../* | */.. | ./* | */./)
+        return 0
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+}
+
+################################################################################
+# Get file permissions in a cross-platform way.
+# Arguments:
+#   $1: File path to check
+# Outputs:
+#   Writes octal permissions to stdout
+# Returns:
+#   0 if successful, 1 if file doesn't exist or stat fails
+################################################################################
+get_file_permissions() {
+    file_path="$1"
+    [ -f "$file_path" ] || return 1
+
+    # Try GNU/Linux stat first, then MacOS/BSD stat
+    if perms=$(stat -c %a "$file_path" 2>/dev/null); then
+        printf '%s' "$perms"
+        return 0
+    elif perms=$(stat -f %Lp "$file_path" 2>/dev/null); then
+        printf '%s' "$perms"
+        return 0
+    else
+        return 1
+    fi
+}
+
+################################################################################
+# Process a single slip directory for cache regeneration.
+# Handles its own error reporting to stderr.
+# Arguments:
+#   $1: Slip directory path
+# Outputs:
+#   Writes cache entry to stdout if successful
+# Returns:
+#   0 if successful, 1 if slip should be skipped
+################################################################################
+process_single_slip() {
+    slip_dir="$1"
+    slip_id=${slip_dir##*/}
+    slip_file="${slip_dir}/README.md"
+
+    # Validate slip_id
+    if ! is_slip_id_valid "${slip_id}"; then
+        print_error "Warning: skipping invalid slip ID: ${slip_id}"
+        return 1
+    fi
+
+    # Slips are stored under lowercase IDs; an uppercase directory could not
+    # be retrieved by its ID and may duplicate a lowercase one.
+    case "${slip_id}" in
+    *[ABCDEF]*)
+        print_error "Warning: skipping slip ID that is not lowercase: ${slip_id}"
+        return 1
+        ;;
+    esac
+
+    if [ ! -r "${slip_dir}" ]; then
+        print_error "Warning: skipping unreadable slip directory: ${slip_dir}"
+        return 1
+    fi
+
+    if [ ! -x "${slip_dir}" ]; then
+        print_error "Warning: skipping untraversable slip directory: ${slip_dir}"
+        return 1
+    fi
+
+    # Validate slip_file
+    if [ ! -f "${slip_file}" ]; then
+        print_error "Warning: skipping missing slip file: ${slip_file}"
+        return 1
+    fi
+
+    if [ ! -r "${slip_file}" ]; then
+        print_error "Warning: skipping unreadable slip file: ${slip_file}"
+        return 1
+    fi
+
+    # Extract title
+    if ! title=$(get_title_or_fail <"${slip_file}"); then
+        print_error "Warning: skipping slip without a title: ${slip_file}"
+        return 1
+    fi
+
+    # Extract tags
+    if ! tags=$(get_tags_or_fail <"${slip_file}"); then
+        print_error "Warning: skipping slip with invalid front matter: ${slip_file}"
+        return 1
+    fi
+
+    # Generate and return cache entry
+    generate_cache_entry "${slip_id}" "${title}" "${tags}"
+    return 0
+}
+
+################################################################################
+# Atomically update cache file with new entry, removing old entry if UUID matches.
+# Preserves file permissions and performs atomic replacement.
+# Arguments:
+#   $1: Cache file path
+#   $2: New cache entry to add
+# Globals:
+#   SLIPBOX_CACHE_RECORD_SEPARATOR
+# Returns:
+#   0 if successful, 1 if the atomic move fails; exits if no temporary file
+#   can be created
+################################################################################
+write_cache_entry() {
+    cache_file=$1
+    new_entry=$2
+
+    # Create temp file on same filesystem as cache file for atomic mv
+    tmp_file=$(create_temp_file_in_dir "$(dirname -- "$cache_file")") ||
+        fail_with "Error: failed to create a temporary file."
+    register_temp_file "$tmp_file"
+
+    rs="${SLIPBOX_CACHE_RECORD_SEPARATOR}"
+    uuid="${new_entry%%"$rs"*}"
+
+    # Save existing permissions if cache file exists
+    perms=""
+    if [ -f "$cache_file" ]; then
+        # Process existing cache entries, removing old entry if UUID matches
+        awk -v uuid="$uuid" -v rs="$rs" '
+            BEGIN { FS = rs; OFS = rs }
+            $1 != uuid { print }
+        ' "$cache_file" >"$tmp_file"
+
+        # Save permissions for restoration later
+        perms=$(get_file_permissions "$cache_file") || perms=""
+    fi
+
+    # Append the new entry
+    printf '%s\n' "$new_entry" >>"$tmp_file"
+
+    # Replace original file atomically
+    if mv "$tmp_file" "$cache_file"; then
+        # Restore permissions if they were saved
+        if [ -n "$perms" ]; then
+            chmod "$perms" "$cache_file"
+        fi
+    else
+        print_error "Error: failed to update cache file: ${cache_file}"
+        rm -f "$tmp_file"
+        return 1
+    fi
+}
+
+################################################################################
+# Check if a string is an RFC 4122-compliant version 4 UUID.
+# Arguments:
+#   $1: String to validate as UUID
+# Returns:
+#   0 if valid UUIDv4 format, 1 if malformed or non-v4
+################################################################################
+is_slip_id_format_valid() {
+    # One hexadecimal digit, either case. The digits are listed rather than
+    # given as ranges, which some locales collate unexpectedly.
+    h='[0123456789abcdefABCDEF]'
+    # shellcheck disable=SC2254 # $h is meant to be expanded as a pattern
+    case "${1}" in
+    $h$h$h$h$h$h$h$h-$h$h$h$h-4$h$h$h-[89abAB]$h$h$h-$h$h$h$h$h$h$h$h$h$h$h$h)
+        return 0
+        ;;
+    esac
+    return 1
+}
+
+################################################################################
+# Check if a slip ID contains no path traversal sequences.
+# Defense-in-depth security even though UUID validation should prevent this.
+# Arguments:
+#   $1: Slip ID to check
+# Returns:
+#   0 if safe, 1 if contains traversal patterns (.. / \)
+################################################################################
+is_slip_id_path_safe() {
+    slip_id="${1}"
+
+    # Check for any path traversal sequences
+    case "$slip_id" in
+    *..* | */* | *\\*)
+        return 1
+        ;;
+    *)
+        return 0
+        ;;
+    esac
+}
+
+################################################################################
+# Validate slip ID format and safety, and normalize it to lowercase.
+# Slip IDs are accepted in either case but always stored in lowercase, so the
+# same UUID cannot name two slips.
+# Arguments:
+#   $1: Slip ID to validate
+# Globals:
+#   slip_id (set to the normalized ID)
+# Returns:
+#   Exits if ID is empty, malformed, or contains path traversal
+################################################################################
+validate_slip_id() {
+    slip_id="${1}"
+
+    [ -n "$slip_id" ] ||
+        fail_with "${SLIPBOX_MISSING_SLIP_ID}" "${SLIPBOX_EXIT_INVALID_INPUT}"
+    is_slip_id_format_valid "${slip_id}" ||
+        fail_with "${SLIPBOX_INVALID_SLIP_ID}" "${SLIPBOX_EXIT_INVALID_INPUT}"
+    is_slip_id_path_safe "${slip_id}" ||
+        fail_with "${SLIPBOX_SLIP_ID_PATH_TRAVERSAL}" \
+            "${SLIPBOX_EXIT_INVALID_INPUT}"
+    slip_id=$(to_lowercase "${slip_id}")
+}
+
+################################################################################
+# Convert hexadecimal letters to lowercase.
+# Arguments:
+#   $1: String to convert
+# Outputs:
+#   Writes the converted string to stdout
+################################################################################
+to_lowercase() {
+    printf '%s' "${1}" | tr 'A-F' 'a-f'
+}
+
+################################################################################
+# Validate slipbox directory existence, permissions, and type.
+# Arguments:
+#   $1: Path to slipbox directory
+#   $2: Require readable access (true/false, default: false)
+#   $3: Require writable access (true/false, default: false)
+#   $4: Must exist (true/false, default: true)
+# Returns:
+#   Exits with error message if validation fails
+################################################################################
+validate_slipbox() {
+    path="$1"
+    readable="${2:-false}"
+    writable="${3:-false}"
+    must_exist="${4:-true}"
+
+    if [ "$must_exist" = "true" ]; then
+        [ -d "$path" ] || fail_with "${SLIPBOX_PATH_NOT_FOUND}"
+    elif [ -e "$path" ]; then
+        [ -d "$path" ] || fail_with "${SLIPBOX_NOT_A_DIRECTORY}"
+    fi
+
+    if [ -d "$path" ]; then
+        if [ "$readable" = "true" ]; then
+            [ -r "$path" ] || fail_with "${SLIPBOX_NOT_READABLE}"
+            [ -x "$path" ] || fail_with "${SLIPBOX_NOT_TRAVERSABLE}"
+        fi
+
+        if [ "$writable" = "true" ]; then
+            [ -w "$path" ] || fail_with "${SLIPBOX_NOT_WRITABLE}"
+        fi
+    fi
+}
+
+################################################################################
+# Validate slip directory for read operations (get command).
+# Arguments:
+#   $1: Slip directory path
+# Returns:
+#   Exits if directory missing, not readable, or not traversable
+################################################################################
+validate_slip_directory_for_read() {
+    slip_dir="$1"
+    [ -d "$slip_dir" ] ||
+        fail_with "${SLIPBOX_SLIP_NOT_FOUND}" "${SLIPBOX_EXIT_NOT_FOUND}"
+    [ -r "$slip_dir" ] || fail_with "${SLIPBOX_SLIP_NOT_READABLE}"
+    [ -x "$slip_dir" ] || fail_with "${SLIPBOX_SLIP_NOT_TRAVERSABLE}"
+}
+
+################################################################################
+# Validate slip directory for write operations (save command).
+# Arguments:
+#   $1: Slip directory path
+# Returns:
+#   Exits if existing path is not directory or not writable
+################################################################################
+validate_slip_directory_for_write() {
+    slip_dir="$1"
+    if [ -e "$slip_dir" ]; then
+        [ -d "$slip_dir" ] || fail_with "${SLIPBOX_SLIP_DIR_NOT_A_DIRECTORY}"
+        [ -w "$slip_dir" ] || fail_with "${SLIPBOX_SLIP_NOT_WRITABLE}"
+    fi
+}
+
+################################################################################
+# Validate slip file for read operations (get command).
+# Arguments:
+#   $1: Slip file path
+# Returns:
+#   Exits if file missing or not readable
+################################################################################
+validate_slip_file_for_read() {
+    slip_file="$1"
+    [ -f "$slip_file" ] ||
+        fail_with "${SLIPBOX_CONTENT_NOT_FOUND}" "${SLIPBOX_EXIT_NOT_FOUND}"
+    [ -r "$slip_file" ] || fail_with "${SLIPBOX_CONTENT_NOT_READABLE}"
+}
+
+################################################################################
+# Validate slip file for write operations (save command).
+# Arguments:
+#   $1: Slip file path
+# Returns:
+#   Exits if existing path is a link, not a file, or not writable
+################################################################################
+validate_slip_file_for_write() {
+    slip_file="$1"
+    # A save replaces the file by renaming a new one into place, which would
+    # silently detach a symbolic or hard link, so refuse to replace a link.
+    if [ -L "$slip_file" ] || { [ -f "$slip_file" ] &&
+        [ -n "$(find "$slip_file" -prune -links +1 2>/dev/null)" ]; }; then
+        fail_with "${SLIPBOX_SLIP_FILE_IS_A_LINK}"
+    fi
+    if [ -e "$slip_file" ]; then
+        [ -f "$slip_file" ] || fail_with "${SLIPBOX_SLIP_FILE_NOT_A_FILE}"
+        [ -w "$slip_file" ] || fail_with "${SLIPBOX_CONTENT_NOT_WRITABLE}"
+    fi
+}
+
+################################################################################
+# Check if SLIPBOX directory needs to be created.
+# Globals:
+#   SLIPBOX
+# Returns:
+#   0 if needs creation, 1 if exists
+################################################################################
+slipbox_needs_creation() {
+    [ ! -e "${SLIPBOX}" ]
+}
+
+################################################################################
+# Find the outermost directory that `mkdir -p` would create for a path.
+# Arguments:
+#   $1: A path that does not exist
+# Outputs:
+#   Writes the outermost missing directory to stdout
+################################################################################
+get_outermost_missing_directory() {
+    dir="${1}"
+    while parent=$(dirname "${dir}") && [ ! -e "${parent}" ]; do
+        dir="${parent}"
+    done
+    printf '%s' "${dir}"
+}
+
+################################################################################
+# Validate slip ID (for use in loops where we skip invalid ones).
+# Arguments:
+#   $1: Slip ID to validate
+# Returns:
+#   0 if valid, 1 if empty/malformed/unsafe
+################################################################################
+is_slip_id_valid() {
+    slip_id="${1}"
+
+    [ -n "${slip_id}" ] || return 1
+    is_slip_id_format_valid "${slip_id}" || return 1
+    is_slip_id_path_safe "${slip_id}" || return 1
+    return 0
+}
+
+################################################################################
+# Write the slip file, then update its cache entry.
+# The slip is renamed into place from a temporary file in the slipbox, so
+# readers see either the old or the new contents, never a partial file. The
+# cache is updated afterwards; if that fails the slip is still saved and
+# `snote -r` rebuilds the cache.
+# Arguments:
+#   $1: Slip ID (UUID)
+#   $2: Slip title
+#   $3: Comma-separated tags
+#   $4: Temporary file with slip content
+# Globals:
+#   SLIPBOX, SLIPBOX_DEFAULT_DIR_PERMS
+# Returns:
+#   Exits if the slip or the cache cannot be written
+################################################################################
+write_slip() {
+    slip_id="${1}"
+    title="${2}"
+    tags="${3}"
+    slip_content_tmp="${4}"
+
+    slip_file="${SLIPBOX}/${slip_id}/README.md"
+
+    # Lock first so that a save that cannot update the cache writes nothing
+    acquire_cache_lock
+
+    # Create slip directory if needed
+    slip_dir="${SLIPBOX}/${slip_id}"
+    if [ ! -e "${slip_dir}" ]; then
+        mkdir -p "${slip_dir}"
+        chmod "$SLIPBOX_DEFAULT_DIR_PERMS" "${slip_dir}"
+    fi
+
+    # Keep the permissions of a slip that is being replaced
+    if perms=$(get_file_permissions "${slip_file}"); then
+        chmod "${perms}" "${slip_content_tmp}"
+    fi
+
+    mv "${slip_content_tmp}" "${slip_file}" ||
+        fail_with "Error: failed to write slip file: ${slip_file}"
+
+    cache_entry=$(generate_cache_entry "${slip_id}" "${title}" "${tags}")
+    write_cache_entry "${SLIPBOX}/.cache" "${cache_entry}" ||
+        fail_with "Error: the slip was saved but the cache was not updated. \
+Run 'snote -r' to rebuild it."
+}
+
+################################################################################
+# Command Handlers
+################################################################################
+
+################################################################################
+# Print the usage message, or the version.
+# Outputs:
+#   Writes to stdout
+################################################################################
+handle_help() {
+    print_usage
+    exit 0
+}
+
+handle_version() {
+    # The name is fixed, so a renamed or linked copy reports the same line.
+    printf 'snote version %s\n' "${SLIPBOX_VERSION}"
+    exit 0
+}
+
+################################################################################
+# Generate a new UUIDv4 slip ID using best available method.
+# Uses UUID_GENERATOR if defined and valid, falls back to uuidgen -r if
+# available, otherwise uses internal fallback implementation.
+# Globals:
+#   UUID_GENERATOR (optional)
+# Outputs:
+#   Writes UUIDv4 to stdout
+# Returns:
+#   0 if successful, exits with error if generation fails
+################################################################################
+handle_next() {
+    if [ -n "${UUID_GENERATOR:-}" ]; then
+        if ! is_uuid_generator_safe "$UUID_GENERATOR"; then
+            fail_with 'Error: UUID_GENERATOR contains unsafe characters.'
+        fi
+        if command -v "$UUID_GENERATOR" >/dev/null 2>&1; then
+            # stdin is the caller's, and only -s reads it.
+            uuid=$("$UUID_GENERATOR" </dev/null) ||
+                fail_with "Error: UUID_GENERATOR failed: ${UUID_GENERATOR}"
+            if is_slip_id_format_valid "$uuid"; then
+                to_lowercase "$uuid"
+                printf '\n'
+                exit 0
+            else
+                fail_with 'Error: UUID_GENERATOR must return a valid UUID v4.'
+            fi
+        else
+            fail_with \
+                "Error: UUID_GENERATOR command not found: ${UUID_GENERATOR}"
+        fi
+    elif command -v uuidgen >/dev/null 2>&1 && uuidgen -r >/dev/null 2>&1; then
+        uuidgen -r | tr 'A-F' 'a-f'
+    else
+        generate_uuid_fallback
+    fi
+}
+
+################################################################################
+# Retrieve and display slip content by ID.
+# Validates slip ID, normalizes slipbox path, validates permissions, and outputs
+# the slip content to stdout.
+# Arguments:
+#   slip_id - Set via command line argument
+# Globals:
+#   SLIPBOX
+# Outputs:
+#   Writes slip content to stdout
+# Returns:
+#   0 if successful, exits with error if slip not found or not readable
+################################################################################
+handle_get() {
+    # Input Validation: Slip ID
+    validate_slip_id "${slip_id}"
+
+    # Normalize and validate slipbox
+    SLIPBOX=$(normalize_slipbox)
+    validate_slipbox "$SLIPBOX" true false true
+
+    # Validate slip directory and file
+    slip_dir="${SLIPBOX}/${slip_id}"
+    validate_slip_directory_for_read "$slip_dir"
+
+    slip_content_path="$slip_dir/README.md"
+    validate_slip_file_for_read "$slip_content_path"
+
+    cat "${SLIPBOX}/${slip_id}/README.md"
+
+}
+
+################################################################################
+# Save slip content from stdin with specified ID.
+# Validates slip ID, creates directories as needed, validates content (title and
+# tags), and atomically writes slip file and updates cache.
+# Arguments:
+#   slip_id - Set via command line argument
+#   stdin - Slip content to save
+# Globals:
+#   SLIPBOX
+#   SLIPBOX_DEFAULT_DIR_PERMS
+# Returns:
+#   0 if successful, exits with error if validation or write fails
+################################################################################
+handle_save() {
+    # Input validation
+    validate_slip_id "${slip_id}"
+    is_yq_supported || fail_with "${SLIPBOX_YQ_UNSUPPORTED}"
+
+    # Normalize and validate slipbox (allow non-existing for creation)
+    SLIPBOX=$(normalize_slipbox)
+    validate_slipbox "$SLIPBOX" false true false
+
+    # Validate slip directory and file for writing
+    slip_dir="${SLIPBOX}/${slip_id}"
+    validate_slip_directory_for_write "$slip_dir"
+
+    slip_file="${SLIPBOX}/${slip_id}/README.md"
+    validate_slip_file_for_write "$slip_file"
+
+    # Create the slipbox if needed. The temporary copy of the slip must be
+    # inside it, so that the slip can be renamed into place atomically. If
+    # the save is then rejected, cleanup removes the directories created here.
+    if slipbox_needs_creation; then
+        created_slipbox_top=$(get_outermost_missing_directory "${SLIPBOX}")
+        mkdir -p "${SLIPBOX}"
+        chmod "$SLIPBOX_DEFAULT_DIR_PERMS" "${SLIPBOX}"
+    fi
+
+    # Store contents of stdin in a tmp file for text processing.
+    # Avoids trailing newline stripping issues with subshells and
+    # preserves contents exactly as provided.
+    slip_content_tmp=$(create_temp_file_in_dir "${SLIPBOX}") ||
+        fail_with "Error: failed to create a temporary file."
+    register_temp_file "$slip_content_tmp"
+    cat >"${slip_content_tmp}"
+
+    # Input Validation: Title and Tags
+    title=$(get_title_or_fail <"${slip_content_tmp}") ||
+        exit "${SLIPBOX_EXIT_INVALID_INPUT}"
+    tags=$(get_tags_or_fail <"${slip_content_tmp}") ||
+        exit "${SLIPBOX_EXIT_INVALID_INPUT}"
+
+    # Write the slip (updates cache as well). Past this point the slipbox
+    # holds the slip, so it is kept even if updating the cache fails.
+    created_slipbox_top=""
+    write_slip "${slip_id}" "${title}" "${tags}" "${slip_content_tmp}"
+
+}
+
+################################################################################
+# Regenerate the slip cache by scanning all slip directories.
+# Discovers all slip directories, validates each slip's content, and rebuilds
+# the cache file atomically with proper permission preservation.
+# Globals:
+#   SLIPBOX
+# Outputs:
+#   Writes progress information to stderr
+# Returns:
+#   0 if successful, exits with error if cache write fails
+################################################################################
+handle_regenerate() {
+    # Normalize and validate slipbox (readable and writable)
+    SLIPBOX=$(normalize_slipbox)
+    validate_slipbox "$SLIPBOX" true true true
+    is_yq_supported || fail_with "${SLIPBOX_YQ_UNSUPPORTED}"
+
+    # Hold the lock for the whole scan so a concurrent save is not lost
+    acquire_cache_lock
+
+    # Create temp files (on same filesystem as slipbox for atomic mv)
+    cache_tmp=$(create_temp_file_in_dir "${SLIPBOX}") ||
+        fail_with "Error: failed to create a temporary file."
+    register_temp_file "$cache_tmp"
+
+    # Save old permissions if cache exists
+    cache_file="${SLIPBOX}/.cache"
+    perms=""
+    if [ -f "$cache_file" ]; then
+        perms=$(get_file_permissions "$cache_file") || perms=""
+    fi
+
+    # Clear temp cache file to ensure it starts empty
+    : >"$cache_tmp"
+
+    # Attempt to process all slips
+    count=0
+    # Slip directories are the non-hidden directories in the slipbox
+    for slip_dir in "${SLIPBOX}"/*; do
+        [ -d "$slip_dir" ] || continue
+        # Process slip and append cache entry if successful
+        if cache_entry=$(process_single_slip "$slip_dir"); then
+            printf '%s\n' "$cache_entry" >>"$cache_tmp"
+            count=$((count + 1))
+        fi
+    done
+
+    # Warn if no slips were processed
+    [ "$count" -gt 0 ] || print_error 'Warning: no slips found to regenerate.'
+
+    # Atomically replace old cache file
+    if mv "$cache_tmp" "$cache_file"; then
+        if [ -n "$perms" ]; then
+            chmod "$perms" "$cache_file"
+        fi
+    else
+        rm -f "$cache_tmp"
+        fail_with "Error: failed to update cache file: ${cache_file}"
+    fi
+
+    # Log success to stderr
+    print_error "Regeneration complete. ${count} slip(s) processed."
+}
+
+################################################################################
+# List all slips with their titles and tags from the cache.
+# Reads the cache file and formats each slip entry for display with UUID,
+# title, and hash-prefixed tags.
+# Globals:
+#   SLIPBOX
+#   SLIPBOX_CACHE_RECORD_SEPARATOR, SLIPBOX_MAX_TAG_LENGTH
+# Outputs:
+#   Writes formatted slip list to stdout (tab-separated: UUID, title, tags)
+# Returns:
+#   0 if successful; exits with an error, printing nothing, if the cache is
+#   missing, unreadable, or damaged
+################################################################################
+handle_list() {
+    SLIPBOX=$(normalize_slipbox)
+    validate_slipbox "$SLIPBOX" true false true
+
+    cache_file="${SLIPBOX}/.cache"
+    [ -f "${cache_file}" ] || fail_with "${SLIPBOX_CACHE_NOT_FOUND}"
+    [ -r "${cache_file}" ] || fail_with "${SLIPBOX_CACHE_NOT_READABLE}"
+
+    # Check every record before printing any, so a damaged cache lists
+    # nothing rather than a partial or garbled listing. LC_ALL=C makes the
+    # bracket expressions match bytes regardless of the locale.
+    if ! listing=$(LC_ALL=C awk -v FS="${SLIPBOX_CACHE_RECORD_SEPARATOR}" \
+        -v max_tag_length="${SLIPBOX_MAX_TAG_LENGTH}" '
+        BEGIN {
+            h = "[0123456789abcdef]"
+            uuid = "^" h h h h h h h h "-" h h h h "-4" h h h "-[89ab]" h h h \
+                "-" h h h h h h h h h h h h "$"
+        }
+        function damaged() { failed = 1; exit 2 }
+        {
+            if (NF != 3 || $1 !~ uuid || ($1 in seen)) damaged()
+            if ($2 == "" || $2 ~ /[\001-\037\177]/) damaged()
+            seen[$1] = 1
+
+            tags = ""
+            if ($3 != "") {
+                n = split($3, taglist, ",")
+                for (i = 1; i <= n; i++) {
+                    if (taglist[i] !~ /^[A-Za-z0-9_-]+$/ ||
+                        length(taglist[i]) > max_tag_length) damaged()
+                    tags = tags (i > 1 ? " " : "") "#" taglist[i]
+                }
+            }
+            lines[NR] = $1 "\t" $2 "\t" tags
+        }
+        END {
+            if (failed) exit 2
+            for (i = 1; i <= NR; i++) print lines[i]
+        }
+    ' "${cache_file}"); then
+        fail_with "${SLIPBOX_CACHE_DAMAGED}"
+    fi
+
+    [ -z "${listing}" ] || printf '%s\n' "${listing}"
+    exit 0
+}
+
+################################################################################
+# Main
+################################################################################
+
+main() {
+    # State shared with cleanup, which runs on every exit.
+    temp_files=""
+    cache_lock=""
+    created_slipbox_top=""
+
+    trap cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    parse_options "$@"
+
+    case "${action}" in
+    help) handle_help ;;
+    version) handle_version ;;
+    next) handle_next ;;
+    get) handle_get ;;
+    save) handle_save ;;
+    regenerate) handle_regenerate ;;
+    list) handle_list ;;
+    *) fail_with_usage_error ;;
+    esac
+}
+
+main "$@"

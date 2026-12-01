@@ -1,0 +1,233 @@
+.Dd December 1, 2026
+.Dt SNOTE 1
+.Os
+.Sh NAME
+.Nm snote
+.Nd keep a slipbox of Markdown notes named by UUID
+.Sh SYNOPSIS
+.Nm
+.Fl h | v | n | r | l
+.Nm
+.Fl g Ar id
+.Nm
+.Fl s Ar id
+.Sh DESCRIPTION
+.Nm
+stores notes, called slips, in the directory named by
+.Ev SLIPBOX .
+Each slip is a Markdown file identified by a version 4 UUID, and
+.Nm
+keeps a cache of their titles and tags for fast listing.
+.Pp
+.Nm
+is a building block for scripts and other tools.
+Data goes in on standard input, and only
+.Fl s
+reads it; every other option leaves standard input unread.
+Standard output carries only data, and nothing at all when a command fails.
+Errors, warnings and progress go to standard error, and their wording may
+change: use the exit status instead.
+.Nm
+has no delete command, by design, and never removes a slip.
+.Pp
+Exactly one of the following options is required:
+.Bl -tag -width Ds
+.It Fl h
+Print the usage message.
+.It Fl v
+Print
+.Dq snote version X.Y.Z .
+.It Fl n
+Print a new slip ID and a newline.
+The ID comes from
+.Ev UUID_GENERATOR
+if it is set, otherwise from
+.Xr uuidgen 1 ,
+otherwise from
+.Pa /dev/urandom .
+.It Fl g Ar id
+Print the slip with the given ID, byte for byte.
+.It Fl s Ar id
+Read a slip from standard input and save it under the given ID, creating the
+slipbox and the slip if they do not exist.
+The whole input is read and validated before anything is written, so a
+rejected save changes nothing.
+An existing slip is replaced atomically, and
+.Fl s
+refuses to replace a slip file that is a symbolic or hard link.
+Nothing is printed on success.
+.It Fl r
+Rebuild the cache from the slips.
+A slip that fails validation is skipped, with messages on standard error;
+the last line on standard error is
+.Dq Regeneration complete. N slip(s) processed.
+Nothing is printed on standard output.
+.It Fl l
+List the slips in the cache, one line per slip, with three fields separated
+by single tabs: the slip ID, the title, and the tags.
+The title never contains a tab or another ASCII control character.
+The tags are separated by spaces, each prefixed with
+.Ql # ;
+the field is empty, and the line ends with a tab, when a slip has no tags.
+The order of the lines is unspecified.
+.Pp
+The whole cache is checked before anything is printed.
+If any record is damaged,
+.Fl l
+prints nothing and fails;
+.Nm Fl r
+rebuilds the cache.
+A slip changed outside
+.Nm
+is listed correctly after
+.Nm Fl r .
+.El
+.Pp
+Slip IDs are accepted in either case, and stored and printed in lowercase.
+.Ss Slip format
+Slips are text with LF (Unix) line endings; with CRLF line endings the front
+matter is not recognised.
+.Pp
+A slip must have a title: the first line outside fenced code blocks that
+starts with
+.Ql #
+and a space or tab
+.Pq Ql # Title .
+That line must have text; indented and underlined headings are not titles.
+A closing sequence
+.Pq Ql # Title #
+is not part of the title, tabs in a title become spaces, and other ASCII
+control characters are dropped.
+.Pp
+Optional YAML front matter between
+.Ql ---
+lines at the top of the slip is a mapping, or empty apart from comments.
+Its
+.Cm tags
+key, if present, is a sequence of strings of 1 to 64 letters, digits,
+underscores or hyphens.
+YAML reads a tag made only of digits as a number, so quote it
+.Pq Ql - \(dq2024\(dq .
+Other keys are kept but not read.
+.Pp
+Saves and
+.Fl r
+may run concurrently; they take turns on a lock.
+If
+.Nm
+is killed while holding the lock, the next save or
+.Fl r
+waits about ten seconds, then fails and names the lock file to remove.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev SLIPBOX
+The slipbox directory.
+Required.
+The path may not contain spaces, tabs, newlines, or shell metacharacters, and
+a path that does not exist yet may not contain
+.Ql \&.
+or
+.Ql \&..
+components.
+.It Ev UUID_GENERATOR
+A command for
+.Fl n
+to run instead of
+.Xr uuidgen 1 ,
+named by letters, digits,
+.Ql _ ,
+.Ql - ,
+.Ql \&.
+and
+.Ql / .
+It must print a version 4 UUID.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa $SLIPBOX/<id>/README.md
+A slip.
+A slipbox or slip directory that
+.Fl s
+creates gets mode 700, and a new slip file mode 600; a slip file that is
+replaced keeps its mode.
+.It Pa $SLIPBOX/.cache , Pa $SLIPBOX/.cache.lock , Pa $SLIPBOX/.snote.*
+The cache, its lock, and temporary files.
+They are internal and may change; use
+.Fl l
+rather than reading the cache.
+When the slipbox is synced between machines, exclude the lock and the
+temporary files from syncing.
+.El
+.Pp
+Other entries are left alone.
+Hidden entries and plain files in the slipbox are ignored,
+.Fl r
+warns about directories that are not slips, and files next to
+.Pa README.md
+in a slip directory, such as attachments, are never read or changed.
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+Success.
+.It 1
+A problem with the environment or the system:
+.Ev SLIPBOX
+unset or unusable, missing permissions, an unsupported
+.Xr yq 1 ,
+an unusable or failing
+.Ev UUID_GENERATOR ,
+a missing or damaged cache
+.Pq Fl l ,
+a slip file that is a link
+.Pq Fl s ,
+or a failed write.
+.It 2
+A usage error: no option, an unknown option, a missing option argument, more
+than one action, or an extra operand.
+.It 3
+No such slip
+.Pq Fl g .
+.It 4
+Invalid input: a missing, malformed or unsafe slip ID, or slip contents that
+fail validation.
+.It 5
+The cache is locked by another
+.Nm
+process; try again.
+.El
+.Sh EXAMPLES
+Create a slip and list the slips:
+.Bd -literal -offset indent
+id=$(snote -n)
+printf '# How to Take Smart Notes\en\enNotes on Ahrens.\en' |
+    snote -s "$id"
+snote -l
+.Ed
+.Pp
+Edit a slip through a temporary copy, so that saving it with
+.Fl s
+validates it and updates the cache:
+.Bd -literal -offset indent
+tmp=$(mktemp)
+snote -g "$id" >"$tmp" && "$EDITOR" "$tmp" && snote -s "$id" <"$tmp"
+rm -f "$tmp"
+.Ed
+.Pp
+List the slips sorted by title:
+.Bd -literal -offset indent
+snote -l | sort -t "$(printf '\et')" -k 2
+.Ed
+.Sh SEE ALSO
+.Xr uuidgen 1 ,
+.Xr yq 1
+.Pp
+.Lk https://github.com/mikefarah/yq
+.Po
+.Nm
+requires mikefarah's
+.Xr yq 1
+version 4 for
+.Fl s
+and
+.Fl r
+.Pc
